@@ -96,7 +96,7 @@ Operações:
 4. **Segmento ativo (o último)** com erro → `truncate` do arquivo no offset do primeiro registro inválido, registrar no log quantos bytes foram descartados, e seguir. Isso cobre o caso normal de crash no meio de uma escrita.
 5. Abrir o segmento ativo para escrita no fim do arquivo.
 
-Limitação aceita no v1: corrupção no **meio** do segmento ativo descarta também os registros válidos que vêm depois. Opção `Strict` (a decidir) faria recusar abrir nesse caso.
+Limitação aceita no v1: corrupção no **meio** do segmento ativo descarta também os registros válidos que vêm depois. `Options.Strict` (padrão `false`) faz o `Open` recusar nesse caso, sem alterar o arquivo. Os avisos (bytes descartados) vão para `Options.Logf`, ou `log.Printf` se for nil.
 
 ## 7. Compactação (fase 2)
 
@@ -154,7 +154,6 @@ Autenticação: header `Authorization: Bearer <KVDB_TOKEN>` em todas as rotas (e
 
 - Lock do diretório: `O_EXCL` num arquivo (simples, mas fica "preso" se o processo morrer) ou `flock`/`LockFileEx` via `github.com/gofrs/flock` (única dependência externa que sugerimos aceitar).
 - Valor padrão de `SyncPolicy` em produção: `SyncAlways` ou `SyncInterval`.
-- Modo `Strict` na recuperação.
 - Operações atômicas como incremento (necessárias para contador de cliques no app).
 - Nome do projeto e do módulo Go (hoje `github.com/devfe00/test-banco`).
 

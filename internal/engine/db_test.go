@@ -235,11 +235,9 @@ func TestGetDetectsCorruption(t *testing.T) {
 	}
 }
 
-// No M1, Open recusa um arquivo corrompido em vez de ignorar em silêncio.
-// ATENÇÃO (M2): quando a recuperação de crash for implementada, a CAUDA
-// truncada do segmento ativo passará a ser cortada automaticamente; este
-// teste de corrupção deve continuar valendo para corrupção no meio do arquivo.
-func TestOpenRejectsCorruptSegment(t *testing.T) {
+// No modo Strict, Open recusa um arquivo corrompido em vez de recuperar.
+// (Sem Strict, o registro inválido do fim é cortado: ver recovery_test.go.)
+func TestOpenRejectsCorruptSegmentWhenStrict(t *testing.T) {
 	dir := t.TempDir()
 	opts := engine.Options{SyncPolicy: engine.SyncNever}
 	db := openDB(t, dir, opts)
@@ -248,6 +246,7 @@ func TestOpenRejectsCorruptSegment(t *testing.T) {
 
 	flipLastByte(t, dir)
 
+	opts.Strict = true
 	_, err := engine.Open(dir, opts)
 	if !errors.Is(err, record.ErrCorrupt) {
 		t.Fatalf("err = %v; quer ErrCorrupt", err)
