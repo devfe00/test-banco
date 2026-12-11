@@ -1,14 +1,9 @@
 package engine
 
-// Este arquivo é o M1 do engine: Put, Get e Delete sobre UM único arquivo de
-// dados (segmento), mais a recuperação de crash do fim do arquivo (M2.1).
-// Ainda NÃO tem: rotação de segmentos, lock do diretório e compactação.
-//
-// Ideia central (estilo Bitcask):
-//   - o arquivo só cresce: cada Put/Delete vira um registro no FIM do arquivo;
-//   - um mapa em memória (o "índice") guarda, para cada chave, ONDE no arquivo
-//     está o registro mais recente dela;
-//   - Get = olhar o índice + ler esse pedaço do arquivo (uma leitura em disco).
+// Este arquivo implementa o Put, Get e Delete sobre segmentos rotacionados
+// (000001.seg, 000002.seg, ...), recuperação de crash no segmento ativo e
+// recusa de corrupção em segmentos antigos (M2.1 + M2.2).
+// Ainda NÃO tem: lock do diretório, fsync de diretório, SyncInterval e compactação.
 
 import (
 	"bufio"
@@ -20,149 +15,224 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/devfe00/test-banco/internal/record"
 	"github.com/devfe00/test-banco/internal/store"
 )
 
-// segmentName é o nome do único arquivo de dados no M1.
-// No M2 haverá vários (000001.seg, 000002.seg, ...).
-const segmentName = "000001.seg"
+const (
+	defaultMaxSegmentSize int64 = 64 << 20 // 64 MiB
+	segmentExt                  = ".seg"
+)
 
 // ErrClosed é devolvido por qualquer operação feita depois de Close.
 var ErrClosed = errors.New("engine: banco fechado")
 
-// entry diz onde está o registro mais recente de uma chave dentro do arquivo.
+// entry diz onde está o registro mais recente de uma chave.
 type entry struct {
-	offset int64 // posição (em bytes) onde o registro começa
-	size   int   // tamanho total do registro (cabeçalho + chave + valor)
+	segID  uint64
+	offset int64
+	size   int
 }
 
 // DB é o banco aberto sobre um diretório. É seguro para uso concorrente:
 // várias leituras ao mesmo tempo, mas só uma escrita por vez.
 type DB struct {
-	mu     sync.RWMutex     // leitores (Get) usam RLock; escritores (Put/Delete/Close) usam Lock
-	opts   Options          // configuração escolhida no Open
-	file   *os.File         // o arquivo do segmento, aberto para leitura e escrita
-	size   int64            // quantos bytes válidos o arquivo tem = onde o próximo registro será escrito
-	index  map[string]entry // chave -> posição do registro mais recente dela
-	closed bool             // true depois de Close
-	broken error            // se não for nil, uma falha de disco tornou as escritas inseguras
+	mu             sync.RWMutex
+	dir            string
+	opts           Options
+	maxSegmentSize int64
+
+	segments   map[uint64]*os.File // todos os segmentos abertos (inclusive o ativo)
+	activeID   uint64              // ID do segmento atual de escrita
+	activeFile *os.File            // arquivo do segmento ativo
+	activeSize int64               // bytes válidos escritos no segmento ativo
+
+	index  map[string]entry
+	closed bool
+	broken error
 }
 
 // Garante em tempo de compilação que *DB cumpre o contrato store.Store.
 var _ store.Store = (*DB)(nil)
 
-// Open abre (ou cria) o banco no diretório dir e reconstrói o índice lendo o
-// arquivo de dados do começo ao fim. Se o fim do arquivo estiver incompleto ou
-// corrompido (típico de crash no meio de uma escrita), ele é cortado e o banco
-// abre com o que veio antes; com Options.Strict, Open devolve erro em vez disso.
+func segmentFileName(id uint64) string {
+	return fmt.Sprintf("%06d%s", id, segmentExt)
+}
+
+func parseSegmentID(name string) (uint64, bool) {
+	if !strings.HasSuffix(name, segmentExt) {
+		return 0, false
+	}
+	base := strings.TrimSuffix(name, segmentExt)
+	if len(base) != 6 {
+		return 0, false
+	}
+	for i := 0; i < len(base); i++ {
+		if base[i] < '0' || base[i] > '9' {
+			return 0, false
+		}
+	}
+	id, err := strconv.ParseUint(base, 10, 64)
+	if err != nil || id == 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+func listSegmentIDs(dir string) ([]uint64, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("engine: listando diretório: %w", err)
+	}
+	var ids []uint64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if id, ok := parseSegmentID(e.Name()); ok {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids, nil
+}
+
+// Open abre (ou cria) o banco no diretório dir e reconstrói o índice lendo os
+// segmentos em ordem crescente de ID.
 func Open(dir string, opts Options) (*DB, error) {
-	// SyncInterval (fsync em segundo plano) só chega no M2. Recusamos em vez de
-	// fingir que funciona: aceitar calado enfraqueceria a durabilidade.
 	if opts.SyncPolicy == SyncInterval {
 		return nil, fmt.Errorf("%w: SyncInterval", ErrNotImplemented)
 	}
 
-	// Cria o diretório se não existir.
+	maxSeg := opts.MaxSegmentSize
+	if maxSeg <= 0 {
+		maxSeg = defaultMaxSegmentSize
+	}
+
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("engine: criando diretório: %w", err)
 	}
 
-	// Abre o arquivo para ler e escrever, criando se necessário.
-	// Não usamos O_APPEND: controlamos o offset nós mesmos (campo size).
-	f, err := os.OpenFile(filepath.Join(dir, segmentName), os.O_RDWR|os.O_CREATE, 0o644)
+	ids, err := listSegmentIDs(dir)
 	if err != nil {
-		return nil, fmt.Errorf("engine: abrindo segmento: %w", err)
+		return nil, err
+	}
+	if len(ids) == 0 {
+		ids = []uint64{1}
 	}
 
-	db := &DB{opts: opts, file: f, index: make(map[string]entry)}
-	if err := db.replay(); err != nil {
-		f.Close()
+	db := &DB{
+		dir:            dir,
+		opts:           opts,
+		maxSegmentSize: maxSeg,
+		segments:       make(map[uint64]*os.File, len(ids)),
+		index:          make(map[string]entry),
+	}
+
+	if err := db.openAndReplay(ids); err != nil {
+		_ = db.closeFiles()
 		return nil, err
 	}
 	return db, nil
 }
 
-// replay lê o arquivo inteiro, registro por registro, e reconstrói o índice
-// e o campo size. Registros mais novos sobrescrevem os mais antigos, e um
-// registro de delete remove a chave do índice. Ao encontrar um registro
-// inválido, chama recoverTail e para de ler: tudo dali em diante é descartado.
-func (db *DB) replay() error {
-	// SectionReader lê sem mexer na posição do arquivo; bufio evita uma
-	// chamada de sistema por registro.
-	rd := bufio.NewReader(io.NewSectionReader(db.file, 0, math.MaxInt64))
+func (db *DB) openAndReplay(ids []uint64) error {
+	lastIdx := len(ids) - 1
+
+	for i, id := range ids {
+		isLast := i == lastIdx
+		name := segmentFileName(id)
+		path := filepath.Join(db.dir, name)
+
+		flag := os.O_RDONLY
+		if isLast {
+			flag = os.O_RDWR | os.O_CREATE
+		}
+
+		f, err := os.OpenFile(path, flag, 0o644)
+		if err != nil {
+			return fmt.Errorf("engine: abrindo segmento %s: %w", name, err)
+		}
+		db.segments[id] = f
+
+		size, err := db.replaySegment(id, name, f, isLast)
+		if err != nil {
+			return err
+		}
+
+		if isLast {
+			db.activeID = id
+			db.activeFile = f
+			db.activeSize = size
+		}
+	}
+	return nil
+}
+
+func (db *DB) replaySegment(id uint64, name string, f *os.File, isLast bool) (int64, error) {
+	rd := bufio.NewReader(io.NewSectionReader(f, 0, math.MaxInt64))
 
 	var offset int64
 	for {
 		rec, n, err := record.Decode(rd)
 		if errors.Is(err, io.EOF) {
-			break // fim limpo do arquivo
+			break
 		}
 		if err != nil {
-			if rerr := db.recoverTail(offset, err); rerr != nil {
-				return rerr
+			if !isLast {
+				return 0, fmt.Errorf("engine: segmento antigo %s inválido no offset %d: %w", name, offset, err)
 			}
-			break // o fim do arquivo foi cortado em offset; nada mais a ler
+			if rerr := db.recoverActiveTail(name, f, offset, err); rerr != nil {
+				return 0, rerr
+			}
+			break
 		}
 
 		switch rec.Type {
 		case record.TypePut:
-			db.index[string(rec.Key)] = entry{offset: offset, size: n}
+			db.index[string(rec.Key)] = entry{segID: id, offset: offset, size: n}
 		case record.TypeDelete:
 			delete(db.index, string(rec.Key))
 		}
 		offset += int64(n)
 	}
 
-	db.size = offset
-	return nil
+	return offset, nil
 }
 
-// recoverTail trata um registro inválido encontrado em offset durante o replay.
-//   - Erro que não é de formato (ex.: falha real de leitura do disco): devolve
-//     o erro, SEM mexer no arquivo, porque não dá para saber o que há ali.
-//   - Modo Strict: devolve o erro, sem mexer no arquivo.
-//   - Caso normal: corta o arquivo em offset (descartando o registro quebrado
-//     e tudo depois dele), avisa no log quantos bytes foram descartados e
-//     devolve nil.
-//
-// Limitação conhecida: se a corrupção estiver no MEIO do arquivo, os registros
-// bons que vêm depois dela também são descartados. Use Strict para evitar isso.
-func (db *DB) recoverTail(offset int64, cause error) error {
+func (db *DB) recoverActiveTail(name string, f *os.File, offset int64, cause error) error {
 	if !errors.Is(cause, record.ErrTruncated) && !errors.Is(cause, record.ErrCorrupt) {
-		return fmt.Errorf("engine: lendo %s no offset %d: %w", segmentName, offset, cause)
+		return fmt.Errorf("engine: lendo %s no offset %d: %w", name, offset, cause)
 	}
 	if db.opts.Strict {
-		return fmt.Errorf("engine: %s inválido no offset %d (modo Strict): %w", segmentName, offset, cause)
+		return fmt.Errorf("engine: %s inválido no offset %d (modo Strict): %w", name, offset, cause)
 	}
 
-	// Descobre quantos bytes serão descartados (só para o aviso).
-	st, err := db.file.Stat()
+	st, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("engine: consultando tamanho de %s: %w", segmentName, err)
+		return fmt.Errorf("engine: consultando tamanho de %s: %w", name, err)
 	}
 	discarded := st.Size() - offset
 
-	// Corta o arquivo no fim do último registro válido.
-	if err := db.file.Truncate(offset); err != nil {
-		return fmt.Errorf("engine: cortando %s em %d: %w", segmentName, offset, err)
+	if err := f.Truncate(offset); err != nil {
+		return fmt.Errorf("engine: cortando %s em %d: %w", name, offset, err)
 	}
-	// Torna o corte durável (se a política pede fsync), para o lixo não voltar
-	// caso haja outra queda logo em seguida.
 	if db.opts.SyncPolicy != SyncNever {
-		if err := db.file.Sync(); err != nil {
-			return fmt.Errorf("engine: fsync depois de cortar %s: %w", segmentName, err)
+		if err := f.Sync(); err != nil {
+			return fmt.Errorf("engine: fsync depois de cortar %s: %w", name, err)
 		}
 	}
 
 	db.logf("engine: %s: %d bytes inválidos descartados no fim do arquivo (a partir do offset %d): %v",
-		segmentName, discarded, offset, cause)
+		name, discarded, offset, cause)
 	return nil
 }
 
-// logf envia um aviso para Options.Logf, ou para log.Printf se ela for nil.
 func (db *DB) logf(format string, args ...any) {
 	if db.opts.Logf != nil {
 		db.opts.Logf(format, args...)
@@ -171,49 +241,68 @@ func (db *DB) logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
-// checkWritable diz se ainda é seguro escrever: o banco não pode estar
-// fechado nem "quebrado" por uma falha de disco anterior.
-// Quem chama precisa estar segurando o db.mu.
 func (db *DB) checkWritable() error {
 	if db.closed {
 		return ErrClosed
 	}
-	return db.broken // nil quando está tudo bem
+	return db.broken
 }
 
-// appendRecord grava o registro já codificado no FIM do arquivo e, se a
-// política for SyncAlways, força o fsync. Devolve o offset onde o registro
-// ficou. Só avança db.size quando tudo deu certo.
-// Quem chama precisa estar segurando db.mu com Lock.
-func (db *DB) appendRecord(buf []byte) (int64, error) {
-	offset := db.size
+func (db *DB) rotateIfNeeded(incomingBytes int64) error {
+	if db.activeSize == 0 || db.activeSize+incomingBytes <= db.maxSegmentSize {
+		return nil
+	}
 
-	if _, err := db.file.WriteAt(buf, offset); err != nil {
-		// A escrita pode ter gravado só um pedaço. Esse lixo precisa sair, senão
-		// a próxima escrita (que começa no mesmo offset) poderia deixar sobras
-		// no fim do arquivo e quebrar a leitura. Se nem isso funcionar, o banco
-		// se declara inutilizável para escrita.
-		if terr := db.file.Truncate(offset); terr != nil {
+	if db.opts.SyncPolicy != SyncNever {
+		if err := db.activeFile.Sync(); err != nil {
+			db.broken = fmt.Errorf("engine: fsync antes de rotacionar segmento: %w", err)
+			return db.broken
+		}
+	}
+
+	nextID := db.activeID + 1
+	nextName := segmentFileName(nextID)
+	nextPath := filepath.Join(db.dir, nextName)
+
+	f, err := os.OpenFile(nextPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return fmt.Errorf("engine: criando segmento %s: %w", nextName, err)
+	}
+
+	db.segments[nextID] = f
+	db.activeID = nextID
+	db.activeFile = f
+	db.activeSize = 0
+	return nil
+}
+
+func (db *DB) appendRecord(buf []byte) (uint64, int64, error) {
+	if err := db.rotateIfNeeded(int64(len(buf))); err != nil {
+		return 0, 0, err
+	}
+
+	segID := db.activeID
+	offset := db.activeSize
+
+	if _, err := db.activeFile.WriteAt(buf, offset); err != nil {
+		if terr := db.activeFile.Truncate(offset); terr != nil {
 			db.broken = fmt.Errorf("engine: escrita falhou (%v) e não foi possível desfazê-la (%v)", err, terr)
 		}
-		return 0, fmt.Errorf("engine: escrevendo registro: %w", err)
+		return 0, 0, fmt.Errorf("engine: escrevendo registro: %w", err)
 	}
 
 	if db.opts.SyncPolicy == SyncAlways {
-		if err := db.file.Sync(); err != nil {
-			// Depois de uma falha de fsync não dá para saber o que chegou ao
-			// disco. O jeito seguro é parar de aceitar escritas.
+		if err := db.activeFile.Sync(); err != nil {
 			db.broken = fmt.Errorf("engine: fsync falhou, banco inutilizável para escrita: %w", err)
-			return 0, db.broken
+			return 0, 0, db.broken
 		}
 	}
 
-	db.size += int64(len(buf))
-	return offset, nil
+	db.activeSize += int64(len(buf))
+	return segID, offset, nil
 }
 
-// Put grava (ou sobrescreve) o valor de uma chave. O valor antigo continua
-// no arquivo, mas o índice passa a apontar para o novo registro.
+// Put grava (ou sobrescreve) o valor de uma chave.
 func (db *DB) Put(key, value []byte) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -222,25 +311,21 @@ func (db *DB) Put(key, value []byte) error {
 		return err
 	}
 
-	// Encode valida (chave vazia, limites de tamanho) ANTES de tocar no disco.
 	buf, err := record.Encode(record.Record{Type: record.TypePut, Key: key, Value: value})
 	if err != nil {
 		return err
 	}
 
-	offset, err := db.appendRecord(buf)
+	segID, offset, err := db.appendRecord(buf)
 	if err != nil {
 		return err
 	}
 
-	// O índice só muda depois que o registro está no arquivo.
-	db.index[string(key)] = entry{offset: offset, size: len(buf)}
+	db.index[string(key)] = entry{segID: segID, offset: offset, size: len(buf)}
 	return nil
 }
 
 // Get devolve o valor mais recente da chave, ou store.ErrNotFound.
-// Lê o registro do disco e confere o CRC: se o arquivo foi corrompido,
-// devolve erro (record.ErrCorrupt) em vez de um valor errado.
 func (db *DB) Get(key []byte) ([]byte, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
@@ -254,29 +339,29 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 		return nil, store.ErrNotFound
 	}
 
-	// Lê exatamente os bytes do registro, na posição que o índice indicou.
+	f, ok := db.segments[e.segID]
+	if !ok {
+		return nil, fmt.Errorf("engine: segmento %s não encontrado para chave", segmentFileName(e.segID))
+	}
+
 	buf := make([]byte, e.size)
-	if _, err := db.file.ReadAt(buf, e.offset); err != nil {
+	if _, err := f.ReadAt(buf, e.offset); err != nil {
 		return nil, fmt.Errorf("engine: lendo registro no offset %d: %w", e.offset, err)
 	}
 
-	// Decode confere o checksum.
 	rec, _, err := record.Decode(bytes.NewReader(buf))
 	if err != nil {
 		return nil, fmt.Errorf("engine: registro no offset %d: %w", e.offset, err)
 	}
 
-	// Defesa extra: o registro lido precisa ser da chave pedida.
 	if !bytes.Equal(rec.Key, key) {
 		return nil, fmt.Errorf("engine: registro no offset %d é de outra chave: %w", e.offset, record.ErrCorrupt)
 	}
 
-	// rec.Value já é uma cópia só nossa (veio de um buffer recém-alocado).
 	return rec.Value, nil
 }
 
-// Delete remove a chave gravando um "tombstone" (registro de morte) no
-// arquivo. Apagar uma chave que não existe não é erro e não escreve nada.
+// Delete remove a chave gravando um tombstone no segmento ativo.
 func (db *DB) Delete(key []byte) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -285,7 +370,6 @@ func (db *DB) Delete(key []byte) error {
 		return err
 	}
 
-	// Chave inexistente: nada a fazer (e não poluímos o arquivo com tombstone).
 	if _, ok := db.index[string(key)]; !ok {
 		return nil
 	}
@@ -294,7 +378,7 @@ func (db *DB) Delete(key []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err := db.appendRecord(buf); err != nil {
+	if _, _, err := db.appendRecord(buf); err != nil {
 		return err
 	}
 
@@ -302,8 +386,19 @@ func (db *DB) Delete(key []byte) error {
 	return nil
 }
 
-// Close fecha o arquivo. Pode ser chamado mais de uma vez (as seguintes não
-// fazem nada). Depois dele, todas as operações devolvem ErrClosed.
+func (db *DB) closeFiles() error {
+	var firstErr error
+	for id, f := range db.segments {
+		if err := f.Close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("engine: fechando %s: %w", segmentFileName(id), err)
+		}
+	}
+	db.segments = nil
+	db.activeFile = nil
+	return firstErr
+}
+
+// Close fecha todos os arquivos de segmento abertos.
 func (db *DB) Close() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -312,5 +407,5 @@ func (db *DB) Close() error {
 		return nil
 	}
 	db.closed = true
-	return db.file.Close()
+	return db.closeFiles()
 }
