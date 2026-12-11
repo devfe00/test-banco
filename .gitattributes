@@ -1,0 +1,5 @@
+# Mesmo fim de linha (LF) no Windows e no macOS, senão arquivos de teste divergem.
+* text=auto eol=lf
+# Arquivos binários do banco nunca são convertidos.
+*.seg binary
+testdata/** binary
