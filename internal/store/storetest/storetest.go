@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/SEU-USUARIO/NOME-DO-REPO/internal/store"
+	"github.com/devfe00/test-banco/internal/store"
 )
 
 // Run executa a suíte. newStore deve devolver um Store novo e vazio a cada chamada.

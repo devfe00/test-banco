@@ -14,9 +14,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SEU-USUARIO/NOME-DO-REPO/internal/engine"
-	"github.com/SEU-USUARIO/NOME-DO-REPO/internal/record"
-	"github.com/SEU-USUARIO/NOME-DO-REPO/internal/store"
+	"github.com/devfe00/test-banco/internal/engine"
+	"github.com/devfe00/test-banco/internal/record"
+	"github.com/devfe00/test-banco/internal/store"
 )
 
 // segmentFile devolve o caminho do arquivo de dados dentro de dir.

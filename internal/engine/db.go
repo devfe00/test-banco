@@ -21,8 +21,8 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/SEU-USUARIO/NOME-DO-REPO/internal/record"
-	"github.com/SEU-USUARIO/NOME-DO-REPO/internal/store"
+	"github.com/devfe00/test-banco/internal/record"
+	"github.com/devfe00/test-banco/internal/store"
 )
 
 // segmentName é o nome do único arquivo de dados no M1.

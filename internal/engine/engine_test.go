@@ -3,9 +3,9 @@ package engine_test
 import (
 	"testing"
 
-	"github.com/SEU-USUARIO/NOME-DO-REPO/internal/engine"
-	"github.com/SEU-USUARIO/NOME-DO-REPO/internal/store"
-	"github.com/SEU-USUARIO/NOME-DO-REPO/internal/store/storetest"
+	"github.com/devfe00/test-banco/internal/engine"
+	"github.com/devfe00/test-banco/internal/store"
+	"github.com/devfe00/test-banco/internal/store/storetest"
 )
 
 // Roda a suíte de contrato (a mesma do memstore) contra o engine em disco.

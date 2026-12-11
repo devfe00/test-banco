@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/SEU-USUARIO/NOME-DO-REPO/internal/store/memstore"
+	"github.com/devfe00/test-banco/internal/store/memstore"
 )
 
 func main() {

@@ -156,7 +156,7 @@ Autenticação: header `Authorization: Bearer <KVDB_TOKEN>` em todas as rotas (e
 - Valor padrão de `SyncPolicy` em produção: `SyncAlways` ou `SyncInterval`.
 - Modo `Strict` na recuperação.
 - Operações atômicas como incremento (necessárias para contador de cliques no app).
-- Nome do projeto e do módulo Go (hoje `github.com/SEU-USUARIO/NOME-DO-REPO`).
+- Nome do projeto e do módulo Go (hoje `github.com/devfe00/test-banco`).
 
 ## 13. Roadmap
 

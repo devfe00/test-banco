@@ -6,7 +6,7 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/SEU-USUARIO/NOME-DO-REPO/internal/store"
+	"github.com/devfe00/test-banco/internal/store"
 )
 
 var errClosed = errors.New("memstore: fechado")

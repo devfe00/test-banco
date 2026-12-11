@@ -1,3 +1,3 @@
-module github.com/SEU-USUARIO/NOME-DO-REPO
+module github.com/devfe00/test-banco
 
 go 1.22
