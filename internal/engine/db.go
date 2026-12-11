@@ -1,8 +1,8 @@
 package engine
 
 // Este arquivo é o M1 do engine: Put, Get e Delete sobre UM único arquivo de
-// dados (segmento). Ainda NÃO tem: rotação de segmentos, recuperação de
-// cauda truncada, lock do diretório e compactação (marcos M2 a M4).
+// dados (segmento), mais a recuperação de crash do fim do arquivo (M2.1).
+// Ainda NÃO tem: rotação de segmentos, lock do diretório e compactação.
 //
 // Ideia central (estilo Bitcask):
 //   - o arquivo só cresce: cada Put/Delete vira um registro no FIM do arquivo;
@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -54,9 +55,9 @@ type DB struct {
 var _ store.Store = (*DB)(nil)
 
 // Open abre (ou cria) o banco no diretório dir e reconstrói o índice lendo o
-// arquivo de dados do começo ao fim. Se o arquivo estiver truncado ou
-// corrompido, Open devolve erro (no M2 a cauda truncada passará a ser
-// recuperada automaticamente).
+// arquivo de dados do começo ao fim. Se o fim do arquivo estiver incompleto ou
+// corrompido (típico de crash no meio de uma escrita), ele é cortado e o banco
+// abre com o que veio antes; com Options.Strict, Open devolve erro em vez disso.
 func Open(dir string, opts Options) (*DB, error) {
 	// SyncInterval (fsync em segundo plano) só chega no M2. Recusamos em vez de
 	// fingir que funciona: aceitar calado enfraqueceria a durabilidade.
@@ -86,7 +87,8 @@ func Open(dir string, opts Options) (*DB, error) {
 
 // replay lê o arquivo inteiro, registro por registro, e reconstrói o índice
 // e o campo size. Registros mais novos sobrescrevem os mais antigos, e um
-// registro de delete remove a chave do índice.
+// registro de delete remove a chave do índice. Ao encontrar um registro
+// inválido, chama recoverTail e para de ler: tudo dali em diante é descartado.
 func (db *DB) replay() error {
 	// SectionReader lê sem mexer na posição do arquivo; bufio evita uma
 	// chamada de sistema por registro.
@@ -99,7 +101,10 @@ func (db *DB) replay() error {
 			break // fim limpo do arquivo
 		}
 		if err != nil {
-			return fmt.Errorf("engine: lendo %s no offset %d: %w", segmentName, offset, err)
+			if rerr := db.recoverTail(offset, err); rerr != nil {
+				return rerr
+			}
+			break // o fim do arquivo foi cortado em offset; nada mais a ler
 		}
 
 		switch rec.Type {
@@ -113,6 +118,57 @@ func (db *DB) replay() error {
 
 	db.size = offset
 	return nil
+}
+
+// recoverTail trata um registro inválido encontrado em offset durante o replay.
+//   - Erro que não é de formato (ex.: falha real de leitura do disco): devolve
+//     o erro, SEM mexer no arquivo, porque não dá para saber o que há ali.
+//   - Modo Strict: devolve o erro, sem mexer no arquivo.
+//   - Caso normal: corta o arquivo em offset (descartando o registro quebrado
+//     e tudo depois dele), avisa no log quantos bytes foram descartados e
+//     devolve nil.
+//
+// Limitação conhecida: se a corrupção estiver no MEIO do arquivo, os registros
+// bons que vêm depois dela também são descartados. Use Strict para evitar isso.
+func (db *DB) recoverTail(offset int64, cause error) error {
+	if !errors.Is(cause, record.ErrTruncated) && !errors.Is(cause, record.ErrCorrupt) {
+		return fmt.Errorf("engine: lendo %s no offset %d: %w", segmentName, offset, cause)
+	}
+	if db.opts.Strict {
+		return fmt.Errorf("engine: %s inválido no offset %d (modo Strict): %w", segmentName, offset, cause)
+	}
+
+	// Descobre quantos bytes serão descartados (só para o aviso).
+	st, err := db.file.Stat()
+	if err != nil {
+		return fmt.Errorf("engine: consultando tamanho de %s: %w", segmentName, err)
+	}
+	discarded := st.Size() - offset
+
+	// Corta o arquivo no fim do último registro válido.
+	if err := db.file.Truncate(offset); err != nil {
+		return fmt.Errorf("engine: cortando %s em %d: %w", segmentName, offset, err)
+	}
+	// Torna o corte durável (se a política pede fsync), para o lixo não voltar
+	// caso haja outra queda logo em seguida.
+	if db.opts.SyncPolicy != SyncNever {
+		if err := db.file.Sync(); err != nil {
+			return fmt.Errorf("engine: fsync depois de cortar %s: %w", segmentName, err)
+		}
+	}
+
+	db.logf("engine: %s: %d bytes inválidos descartados no fim do arquivo (a partir do offset %d): %v",
+		segmentName, discarded, offset, cause)
+	return nil
+}
+
+// logf envia um aviso para Options.Logf, ou para log.Printf se ela for nil.
+func (db *DB) logf(format string, args ...any) {
+	if db.opts.Logf != nil {
+		db.opts.Logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 // checkWritable diz se ainda é seguro escrever: o banco não pode estar
