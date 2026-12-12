@@ -39,6 +39,11 @@ var ErrClosed = errors.New("engine: banco fechado")
 // ErrLocked é devolvido quando outro processo ou instância já detém o lock do diretório.
 var ErrLocked = errors.New("engine: diretório já em uso por outro processo")
 
+// ErrMissingSegment é devolvido quando falta um segmento no MEIO da sequência
+// (ex.: existem 000001.seg, 000002.seg e 000004.seg): os dados dele se perderiam
+// em silêncio, então o banco recusa abrir.
+var ErrMissingSegment = errors.New("engine: segmento faltando")
+
 // entry diz onde está o registro mais recente de uma chave.
 type entry struct {
 	segID  uint64
@@ -110,6 +115,19 @@ func listSegmentIDs(dir string) ([]uint64, error) {
 	return ids, nil
 }
 
+// checkContiguous confere que os ids dos segmentos não têm buraco no meio
+// (ex.: 1, 2, 4). Faltar segmentos no COMEÇO (ex.: 3, 4, 5) é normal, porque a
+// compactação apaga os mais antigos. ids precisa estar em ordem crescente.
+func checkContiguous(ids []uint64) error {
+	for i := 1; i < len(ids); i++ {
+		if ids[i] != ids[i-1]+1 {
+			return fmt.Errorf("%w: entre %s e %s", ErrMissingSegment,
+				segmentFileName(ids[i-1]), segmentFileName(ids[i]))
+		}
+	}
+	return nil
+}
+
 func cleanTempFiles(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -168,6 +186,11 @@ func Open(dir string, opts Options) (*DB, error) {
 
 	ids, err := listSegmentIDs(dir)
 	if err != nil {
+		_ = lk.Unlock()
+		return nil, err
+	}
+
+	if err := checkContiguous(ids); err != nil {
 		_ = lk.Unlock()
 		return nil, err
 	}
