@@ -165,3 +165,33 @@ func TestValorGrandeRetorna413(t *testing.T) {
 		t.Fatalf("status = %d; quer %d", resp.StatusCode, http.StatusRequestEntityTooLarge)
 	}
 }
+func TestDeleteEIdempotente(t *testing.T) {
+	srv := New(memstore.New(), Config{Token: "segredo"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	url := ts.URL + "/v1/kv/link:abc123"
+
+	// 1) guardar um valor
+	resp := pedido(t, http.MethodPut, url, "https://google.com")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("PUT: status = %d; quer %d", resp.StatusCode, http.StatusNoContent)
+	}
+
+	// 2) apagar duas vezes: as duas devem dar 204
+	for i := 1; i <= 2; i++ {
+		resp = pedido(t, http.MethodDelete, url, "")
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("DELETE #%d: status = %d; quer %d", i, resp.StatusCode, http.StatusNoContent)
+		}
+	}
+
+	// 3) a chave não pode mais existir
+	resp = pedido(t, http.MethodGet, url, "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET depois do DELETE: status = %d; quer %d", resp.StatusCode, http.StatusNotFound)
+	}
+}
