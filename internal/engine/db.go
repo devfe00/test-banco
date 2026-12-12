@@ -395,7 +395,7 @@ func (db *DB) appendRecord(buf []byte) (uint64, int64, error) {
 	return segID, offset, nil
 }
 
-// Put grava (ou sobrescreve) o valor de uma chave.
+// Put grava (ou sobrescreve) o valor de uma chave no segmento ativo e atualiza o índice.
 func (db *DB) Put(key, value []byte) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -416,6 +416,45 @@ func (db *DB) Put(key, value []byte) error {
 
 	db.index[string(key)] = entry{segID: segID, offset: offset, size: len(buf)}
 	return nil
+}
+
+// PutIfAbsent grava o valor apenas se a chave ainda não existir no índice; se já existir, retorna store.ErrAlreadyExists.
+func (db *DB) PutIfAbsent(key, value []byte) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	if err := db.checkWritable(); err != nil {
+		return err
+	}
+
+	// Valida o tamanho antes de gravar no disco mesmo quando a chave já existe.
+	buf, err := record.Encode(record.Record{Type: record.TypePut, Key: key, Value: value})
+	if err != nil {
+		return err
+	}
+
+	if _, exists := db.index[string(key)]; exists {
+		return store.ErrAlreadyExists
+	}
+
+	segID, offset, err := db.appendRecord(buf)
+	if err != nil {
+		return err
+	}
+
+	db.index[string(key)] = entry{segID: segID, offset: offset, size: len(buf)}
+	return nil
+}
+
+// Healthy informa se o banco está aberto e sem falha irrecuperável de escrita/disco.
+func (db *DB) Healthy() error {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	if db.closed {
+		return ErrClosed
+	}
+	return db.broken
 }
 
 // Get devolve o valor mais recente da chave, ou store.ErrNotFound.
