@@ -1,32 +1,58 @@
-// Comando kvdbd: servidor do banco.
-//
-// Responsável: Dev B.
 package main
 
 import (
-	"flag"
-	"fmt"
+	"context"
+	"errors"
+	"log"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
+	"github.com/devfe00/test-banco/internal/server"
 	"github.com/devfe00/test-banco/internal/store/memstore"
 )
 
 func main() {
-	addr := flag.String("addr", ":8080", "endereço de escuta")
-	data := flag.String("data", "./data", "diretório de dados do engine")
-	flag.Parse()
-
 	token := os.Getenv("KVDB_TOKEN")
 	if token == "" {
-		fmt.Fprintln(os.Stderr, "defina KVDB_TOKEN")
-		os.Exit(2)
+		log.Fatal("KVDB_TOKEN não definido: recusando iniciar sem token")
 	}
 
-	// TODO(Dev B): server.New(store, token).ListenAndServe(*addr)
-	// Por enquanto usa o banco em memória; trocar por engine.Open(*data, ...)
-	// quando o marco M3 chegar.
-	s := memstore.New()
-	defer s.Close()
-	fmt.Fprintf(os.Stderr, "kvdbd: servidor ainda não implementado (addr=%s data=%s)\n", *addr, *data)
-	os.Exit(1)
+	addr := os.Getenv("KVDB_ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
+
+	srv := server.New(memstore.New(), server.Config{Token: token})
+
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		log.Printf("kvdbd escutando em %s", addr)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("erro no servidor: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("desligando...")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("erro ao desligar: %v", err)
+	}
+	log.Println("desligado")
 }
