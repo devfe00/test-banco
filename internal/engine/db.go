@@ -1,9 +1,10 @@
 package engine
 
-// Este arquivo implementa o Put, Get e Delete sobre segmentos rotacionados
-// (000001.seg, 000002.seg, ...), recuperação de crash no segmento ativo e
-// recusa de corrupção em segmentos antigos (M2.1 + M2.2).
-// Ainda NÃO tem: lock do diretório, fsync de diretório, SyncInterval e compactação.
+// Este arquivo implementa Put, Get e Delete sobre segmentos rotacionados
+// (000001.seg, 000002.seg, ...), recuperação de crash no segmento ativo,
+// recusa de corrupção em segmentos antigos, lock de diretório (flock),
+// limpeza de *.tmp e fsync de diretório (M2.1 + M2.2 + M2 lock/syncdir).
+// Ainda NÃO tem: SyncInterval em segundo plano e compactação.
 
 import (
 	"bufio"
@@ -22,15 +23,21 @@ import (
 
 	"github.com/devfe00/test-banco/internal/record"
 	"github.com/devfe00/test-banco/internal/store"
+	"github.com/gofrs/flock"
 )
 
 const (
 	defaultMaxSegmentSize int64 = 64 << 20 // 64 MiB
 	segmentExt                  = ".seg"
+	tempExt                     = ".tmp"
+	lockFileName                = "LOCK"
 )
 
 // ErrClosed é devolvido por qualquer operação feita depois de Close.
 var ErrClosed = errors.New("engine: banco fechado")
+
+// ErrLocked é devolvido quando outro processo ou instância já detém o lock do diretório.
+var ErrLocked = errors.New("engine: diretório já em uso por outro processo")
 
 // entry diz onde está o registro mais recente de uma chave.
 type entry struct {
@@ -46,6 +53,7 @@ type DB struct {
 	dir            string
 	opts           Options
 	maxSegmentSize int64
+	dirLock        *flock.Flock
 
 	segments   map[uint64]*os.File // todos os segmentos abertos (inclusive o ativo)
 	activeID   uint64              // ID do segmento atual de escrita
@@ -102,8 +110,34 @@ func listSegmentIDs(dir string) ([]uint64, error) {
 	return ids, nil
 }
 
-// Open abre (ou cria) o banco no diretório dir e reconstrói o índice lendo os
-// segmentos em ordem crescente de ID.
+func cleanTempFiles(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("engine: listando diretório para limpar temporários: %w", err)
+	}
+
+	removedAny := false
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), tempExt) {
+			continue
+		}
+		tmpPath := filepath.Join(dir, e.Name())
+		if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("engine: removendo arquivo temporário %s: %w", e.Name(), err)
+		}
+		removedAny = true
+	}
+
+	if removedAny {
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Open abre (ou cria) o banco no diretório dir, adquire lock exclusivo no
+// diretório, limpa arquivos *.tmp residuais e reconstrói o índice.
 func Open(dir string, opts Options) (*DB, error) {
 	if opts.SyncPolicy == SyncInterval {
 		return nil, fmt.Errorf("%w: SyncInterval", ErrNotImplemented)
@@ -118,26 +152,53 @@ func Open(dir string, opts Options) (*DB, error) {
 		return nil, fmt.Errorf("engine: criando diretório: %w", err)
 	}
 
-	ids, err := listSegmentIDs(dir)
+	lk := flock.New(filepath.Join(dir, lockFileName))
+	locked, err := lk.TryLock()
 	if err != nil {
+		return nil, fmt.Errorf("engine: adquirindo lock do diretório: %w", err)
+	}
+	if !locked {
+		return nil, fmt.Errorf("%w: %s", ErrLocked, dir)
+	}
+
+	if err := cleanTempFiles(dir); err != nil {
+		_ = lk.Unlock()
 		return nil, err
 	}
+
+	ids, err := listSegmentIDs(dir)
+	if err != nil {
+		_ = lk.Unlock()
+		return nil, err
+	}
+
+	createdInitial := false
 	if len(ids) == 0 {
 		ids = []uint64{1}
+		createdInitial = true
 	}
 
 	db := &DB{
 		dir:            dir,
 		opts:           opts,
 		maxSegmentSize: maxSeg,
+		dirLock:        lk,
 		segments:       make(map[uint64]*os.File, len(ids)),
 		index:          make(map[string]entry),
 	}
 
 	if err := db.openAndReplay(ids); err != nil {
-		_ = db.closeFiles()
+		_ = db.closeResources()
 		return nil, err
 	}
+
+	if createdInitial && db.opts.SyncPolicy != SyncNever {
+		if err := syncDir(dir); err != nil {
+			_ = db.closeResources()
+			return nil, err
+		}
+	}
+
 	return db, nil
 }
 
@@ -269,6 +330,15 @@ func (db *DB) rotateIfNeeded(incomingBytes int64) error {
 		return fmt.Errorf("engine: criando segmento %s: %w", nextName, err)
 	}
 
+	if db.opts.SyncPolicy != SyncNever {
+		if err := syncDir(db.dir); err != nil {
+			_ = f.Close()
+			_ = os.Remove(nextPath)
+			db.broken = err
+			return db.broken
+		}
+	}
+
 	db.segments[nextID] = f
 	db.activeID = nextID
 	db.activeFile = f
@@ -386,7 +456,7 @@ func (db *DB) Delete(key []byte) error {
 	return nil
 }
 
-func (db *DB) closeFiles() error {
+func (db *DB) closeResources() error {
 	var firstErr error
 	for id, f := range db.segments {
 		if err := f.Close(); err != nil && firstErr == nil {
@@ -395,10 +465,18 @@ func (db *DB) closeFiles() error {
 	}
 	db.segments = nil
 	db.activeFile = nil
+
+	if db.dirLock != nil {
+		if err := db.dirLock.Unlock(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("engine: liberando lock do diretório: %w", err)
+		}
+		db.dirLock = nil
+	}
+
 	return firstErr
 }
 
-// Close fecha todos os arquivos de segmento abertos.
+// Close fecha todos os arquivos de segmento e libera o lock do diretório.
 func (db *DB) Close() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -407,5 +485,5 @@ func (db *DB) Close() error {
 		return nil
 	}
 	db.closed = true
-	return db.closeFiles()
+	return db.closeResources()
 }
