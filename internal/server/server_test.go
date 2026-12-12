@@ -106,3 +106,62 @@ func TestPutEGetComTokenCerto(t *testing.T) {
 		t.Fatalf("GET: corpo = %q; quer %q", corpo, "https://google.com")
 	}
 }
+
+// pedido envia uma requisição com o token certo e devolve a resposta.
+func pedido(t *testing.T, metodo, url, corpo string) *http.Response {
+	t.Helper()
+
+	req, err := http.NewRequest(metodo, url, strings.NewReader(corpo))
+	if err != nil {
+		t.Fatalf("erro ao criar pedido: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer segredo")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("erro ao enviar pedido: %v", err)
+	}
+	return resp
+}
+
+func TestGetChaveInexistenteRetorna404(t *testing.T) {
+	srv := New(memstore.New(), Config{Token: "segredo"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp := pedido(t, http.MethodGet, ts.URL+"/v1/kv/nao-existe", "")
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d; quer %d", resp.StatusCode, http.StatusNotFound)
+	}
+}
+
+func TestChaveVaziaRetorna400(t *testing.T) {
+	srv := New(memstore.New(), Config{Token: "segredo"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp := pedido(t, http.MethodPut, ts.URL+"/v1/kv/", "valor")
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d; quer %d", resp.StatusCode, http.StatusBadRequest)
+	}
+}
+
+func TestValorGrandeRetorna413(t *testing.T) {
+	srv := New(memstore.New(), Config{Token: "segredo"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 16 MiB + 1 byte: um byte acima do limite da seção 8.
+	grande := strings.Repeat("a", 16<<20+1)
+
+	resp := pedido(t, http.MethodPut, ts.URL+"/v1/kv/chave", grande)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d; quer %d", resp.StatusCode, http.StatusRequestEntityTooLarge)
+	}
+}
