@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/devfe00/test-banco/internal/record"
 	"github.com/devfe00/test-banco/internal/store"
 )
 
@@ -127,5 +128,31 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 			}(w)
 		}
 		wg.Wait()
+	})
+
+	t.Run("PutIfAbsent", func(t *testing.T) {
+		s := open(t)
+		if err := s.PutIfAbsent([]byte("slug"), []byte("https://um.dev")); err != nil {
+			t.Fatalf("primeiro PutIfAbsent falhou: %v", err)
+		}
+		if err := s.PutIfAbsent([]byte("slug"), []byte("https://dois.dev")); !errors.Is(err, store.ErrAlreadyExists) {
+			t.Fatalf("err = %v; quer ErrAlreadyExists", err)
+		}
+		got, err := s.Get([]byte("slug"))
+		if err != nil || !bytes.Equal(got, []byte("https://um.dev")) {
+			t.Fatalf("Get = %q, %v; quer \"https://um.dev\", nil", got, err)
+		}
+	})
+
+	t.Run("LimitesDeTamanho", func(t *testing.T) {
+		s := open(t)
+		bigKey := make([]byte, record.MaxKeySize+1)
+		if err := s.Put(bigKey, []byte("v")); !errors.Is(err, record.ErrTooLarge) {
+			t.Fatalf("chave grande: err = %v; quer ErrTooLarge", err)
+		}
+		bigVal := make([]byte, record.MaxValueSize+1)
+		if err := s.Put([]byte("k"), bigVal); !errors.Is(err, record.ErrTooLarge) {
+			t.Fatalf("valor grande: err = %v; quer ErrTooLarge", err)
+		}
 	})
 }
