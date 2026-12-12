@@ -42,14 +42,9 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 			return
 		}
 
-		if s.token == "" {
-			next.ServeHTTP(w, r)
-			return
-		}
-
 		auth := r.Header.Get("Authorization")
 		const prefix = "Bearer "
-		if !strings.HasPrefix(auth, prefix) || strings.TrimSpace(auth[len(prefix):]) != s.token {
+		if s.token == "" || !strings.HasPrefix(auth, prefix) || strings.TrimSpace(auth[len(prefix):]) != s.token {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
