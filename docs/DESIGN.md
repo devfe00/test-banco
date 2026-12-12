@@ -71,6 +71,9 @@ data/
 - O id é numérico crescente, com 6 dígitos. A **ordem dos ids é a ordem do tempo**: registro mais novo vence.
 - O segmento ativo é aberto para escrita; quando `tamanho + registro > MaxSegmentSize` (padrão 64 MiB), faz `fsync`, vira imutável e cria o próximo id.
 - Arquivos `*.tmp` encontrados na abertura são lixo de compactação interrompida: apagar.
+- Nunca se rotaciona um segmento vazio: um registro maior que `MaxSegmentSize` ganha um segmento só para ele.
+- Os ids precisam ser contínuos (sem buraco no meio). Buraco = segmento faltando: o banco recusa abrir (`ErrMissingSegment`). Faltar os mais antigos é normal (a compactação os apaga).
+- Arquivos que não seguem o padrão `NNNNNN.seg` são ignorados.
 
 ## 5. Engine
 
@@ -91,7 +94,7 @@ Operações:
 ## 6. Recuperação na abertura
 
 1. Pegar o `LOCK`. Apagar `*.tmp`.
-2. Listar segmentos em ordem de id e ler cada um do início ao fim com `Decode`, aplicando put/delete no índice.
+2. Listar segmentos em ordem de id, conferir que não há buraco no meio, e ler cada um do início ao fim com `Decode`, aplicando put/delete no índice.
 3. **Segmento imutável** com `ErrTruncated` ou `ErrCorrupt` → **recusar abrir**, com erro claro (não adivinhar).
 4. **Segmento ativo (o último)** com erro → `truncate` do arquivo no offset do primeiro registro inválido, registrar no log quantos bytes foram descartados, e seguir. Isso cobre o caso normal de crash no meio de uma escrita.
 5. Abrir o segmento ativo para escrita no fim do arquivo.
@@ -138,7 +141,7 @@ Autenticação: header `Authorization: Bearer <KVDB_TOKEN>` em todas as rotas (e
 - Fim de linha: `.gitattributes` força LF.
 - `fsync` de diretório (necessário após criar/renomear arquivo em Linux/macOS) não existe no Windows: isolar em `syncdir_unix.go` e `syncdir_windows.go` com build tags.
 - Sem `mmap` no v1.
-- Lock de diretório: decisão em aberto (ver seção 12).
+- Lock de diretório: arquivo `LOCK` com `github.com/gofrs/flock` (flock no Unix, LockFileEx no Windows). Uma segunda abertura devolve `ErrLocked`; o lock é liberado no `Close` e quando o processo morre.
 - CI roda tudo em Windows, macOS e Linux a cada push.
 
 ## 11. Estratégia de testes
@@ -152,8 +155,7 @@ Autenticação: header `Authorization: Bearer <KVDB_TOKEN>` em todas as rotas (e
 
 ## 12. Decisões em aberto
 
-- Lock do diretório: `O_EXCL` num arquivo (simples, mas fica "preso" se o processo morrer) ou `flock`/`LockFileEx` via `github.com/gofrs/flock` (única dependência externa que sugerimos aceitar).
-- Valor padrão de `SyncPolicy` em produção: `SyncAlways` ou `SyncInterval`.
+- Valor padrão de `SyncPolicy` em produção: proposta de manter `SyncAlways`; `SyncInterval` fica no backlog (hoje devolve `ErrNotImplemented`) e `SyncNever` é só para testes (sem fsync na rotação, um crash pode deixar segmento antigo incompleto).
 - Operações atômicas como incremento (necessárias para contador de cliques no app).
 - Nome do projeto e do módulo Go (hoje `github.com/devfe00/test-banco`).
 
@@ -163,7 +165,7 @@ Autenticação: header `Authorization: Bearer <KVDB_TOKEN>` em todas as rotas (e
 |---|---|---|
 | M0 | formato do registro + contrato + CI (já no esqueleto) | idem |
 | M1 | `Put/Get/Delete` em um segmento, passa `storetest` | servidor HTTP com `memstore`, testado com `curl` |
-| M2 | reabertura, recuperação, rotação de segmentos, testes de crash | deploy do `kvdbd` (ainda com `memstore`) + app na Vercel funcionando contra ele |
+| M2 | reabertura, recuperação, rotação de segmentos, lock de diretório, testes de crash (concluído; faltam fuzz e teste com processo encerrado à força) | deploy do `kvdbd` (ainda com `memstore`) + app na Vercel funcionando contra ele |
 | M3 | integrar engine no `kvdbd`; revisão cruzada | produção com volume persistente; testes no Windows |
 | M4 | compactação + testes de falha | métricas simples, backup, rate limit |
 | M5 | congelar o formato v1 + golden files | documentação de uso e do app |
