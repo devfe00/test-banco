@@ -28,6 +28,12 @@ jobs:
             echo "Arquivos sem gofmt:"; echo "$unformatted"; exit 1
           fi
 
+      - name: go.mod em dia
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
       - name: vet
         run: go vet ./...
 
