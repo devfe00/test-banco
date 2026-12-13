@@ -10,5 +10,7 @@ FROM gcr.io/distroless/static-debian12
 COPY --from=build /out/kvdbd /kvdbd
 VOLUME ["/data"]
 EXPOSE 8080
-# O token vem da variável KVDB_TOKEN (nunca coloque o token na imagem).
-ENTRYPOINT ["/kvdbd", "-addr=:8080", "-data=/data"]
+ENV KVDB_ADDR=:8080
+ENV KVDB_DATA_DIR=/data
+# O token vem de KVDB_TOKEN na hora de rodar (nunca na imagem).
+ENTRYPOINT ["/kvdbd"]
