@@ -195,3 +195,33 @@ func TestDeleteEIdempotente(t *testing.T) {
 		t.Fatalf("GET depois do DELETE: status = %d; quer %d", resp.StatusCode, http.StatusNotFound)
 	}
 }
+func TestTokenQuaseCertoRetorna401(t *testing.T) {
+	srv := New(memstore.New(), Config{Token: "segredo"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	casos := []string{
+		"Bearer segreda",  // mesmo tamanho, último caractere diferente
+		"Bearer Segredo",  // mesmo tamanho, primeira letra diferente
+		"Bearer segred",   // um caractere a menos
+		"Bearer segredoo", // um caractere a mais
+	}
+
+	for _, auth := range casos {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/v1/kv/minha-chave", nil)
+		if err != nil {
+			t.Fatalf("erro ao criar pedido: %v", err)
+		}
+		req.Header.Set("Authorization", auth)
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("erro ao chamar: %v", err)
+		}
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("Authorization %q: status = %d; quer %d", auth, resp.StatusCode, http.StatusUnauthorized)
+		}
+	}
+}
