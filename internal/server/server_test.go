@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/devfe00/test-banco/internal/record"
 	"github.com/devfe00/test-banco/internal/store/memstore"
 )
 
@@ -379,5 +380,88 @@ func TestErro500LogaOErroRealENaoVazaParaOCliente(t *testing.T) {
 				t.Errorf("%s: log %q não contém %q", c.metodo, log, quer)
 			}
 		}
+	}
+}
+
+// TestChaveInvalidaRetorna400 confere que PUT, GET e DELETE rejeitam a mesma
+// chave inválida da mesma forma (a validação é uma função só).
+func TestChaveInvalidaRetorna400(t *testing.T) {
+	srv := novoServidor(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	casos := []struct {
+		nome  string
+		chave string
+	}{
+		{"vazia", ""},
+		{"maior que o limite", strings.Repeat("a", record.MaxKeySize+1)},
+	}
+	metodos := []string{http.MethodPut, http.MethodGet, http.MethodDelete}
+
+	for _, c := range casos {
+		for _, metodo := range metodos {
+			resp := pedido(t, metodo, ts.URL+"/v1/kv/"+c.chave, "valor")
+			resp.Body.Close()
+
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("chave %s, %s: status = %d; quer %d", c.nome, metodo, resp.StatusCode, http.StatusBadRequest)
+			}
+		}
+	}
+}
+
+// TestChaveComBarraCodificada confere que %2F decodifica para "/" e vale como
+// parte da chave: a mesma chave é alcançada com %2F ou com a barra normal.
+func TestChaveComBarraCodificada(t *testing.T) {
+	srv := novoServidor(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp := pedido(t, http.MethodPut, ts.URL+"/v1/kv/pasta%2Farquivo", "conteudo")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("PUT: status = %d; quer %d", resp.StatusCode, http.StatusNoContent)
+	}
+
+	for _, caminho := range []string{"/v1/kv/pasta%2Farquivo", "/v1/kv/pasta/arquivo"} {
+		resp = pedido(t, http.MethodGet, ts.URL+caminho, "")
+		corpo, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("GET %s: erro ao ler corpo: %v", caminho, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s: status = %d; quer %d", caminho, resp.StatusCode, http.StatusOK)
+		}
+		if string(corpo) != "conteudo" {
+			t.Errorf("GET %s: corpo = %q; quer %q", caminho, corpo, "conteudo")
+		}
+	}
+}
+
+// TestChaveComPontosNoMeio confere que ".." dentro de um nome (sem ser um
+// segmento inteiro do caminho) é uma chave comum.
+func TestChaveComPontosNoMeio(t *testing.T) {
+	srv := novoServidor(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	url := ts.URL + "/v1/kv/a..b"
+
+	resp := pedido(t, http.MethodPut, url, "x")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("PUT: status = %d; quer %d", resp.StatusCode, http.StatusNoContent)
+	}
+
+	resp = pedido(t, http.MethodGet, url, "")
+	corpo, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("GET: erro ao ler corpo: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(corpo) != "x" {
+		t.Fatalf("GET: status = %d, corpo = %q; quer %d e %q", resp.StatusCode, corpo, http.StatusOK, "x")
 	}
 }

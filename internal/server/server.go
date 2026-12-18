@@ -87,18 +87,29 @@ func (s *Server) erroInterno(w http.ResponseWriter, r *http.Request, err error) 
 	http.Error(w, "erro interno", http.StatusInternalServerError)
 }
 
+// chaveDoPedido lê a chave do caminho e a valida (não vazia e com no máximo
+// record.MaxKeySize bytes). Se for inválida, já responde 400 e devolve
+// ok=false; quem chamou só precisa dar return.
+func chaveDoPedido(w http.ResponseWriter, r *http.Request) (key string, ok bool) {
+	key = r.PathValue("key")
+	if key == "" {
+		http.Error(w, "empty key", http.StatusBadRequest)
+		return "", false
+	}
+	if len(key) > record.MaxKeySize {
+		http.Error(w, "key too large", http.StatusBadRequest)
+		return "", false
+	}
+	return key, true
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
-	key := r.PathValue("key")
-	if key == "" {
-		http.Error(w, "empty key", http.StatusBadRequest)
-		return
-	}
-	if len(key) > record.MaxKeySize {
-		http.Error(w, "key too large", http.StatusBadRequest)
+	key, ok := chaveDoPedido(w, r)
+	if !ok {
 		return
 	}
 
@@ -131,13 +142,8 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
-	key := r.PathValue("key")
-	if key == "" {
-		http.Error(w, "empty key", http.StatusBadRequest)
-		return
-	}
-	if len(key) > record.MaxKeySize {
-		http.Error(w, "key too large", http.StatusBadRequest)
+	key, ok := chaveDoPedido(w, r)
+	if !ok {
 		return
 	}
 
@@ -158,13 +164,8 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
-	key := r.PathValue("key")
-	if key == "" {
-		http.Error(w, "empty key", http.StatusBadRequest)
-		return
-	}
-	if len(key) > record.MaxKeySize {
-		http.Error(w, "key too large", http.StatusBadRequest)
+	key, ok := chaveDoPedido(w, r)
+	if !ok {
 		return
 	}
 
