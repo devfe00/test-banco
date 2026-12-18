@@ -7,6 +7,8 @@ import (
 	"os"
 )
 
+// syncDir faz fsync do diretório dir, para que a criação, remoção ou renomeação de
+// arquivos nele sobreviva a uma queda de energia (necessário no Linux e no macOS).
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
