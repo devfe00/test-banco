@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/subtle"
 	"errors"
 	"io"
 	"net/http"
@@ -44,7 +45,13 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 
 		auth := r.Header.Get("Authorization")
 		const prefix = "Bearer "
-		if s.token == "" || !strings.HasPrefix(auth, prefix) || strings.TrimSpace(auth[len(prefix):]) != s.token {
+		if s.token == "" || !strings.HasPrefix(auth, prefix) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		got := strings.TrimSpace(auth[len(prefix):])
+		if subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
