@@ -225,3 +225,31 @@ func TestTokenQuaseCertoRetorna401(t *testing.T) {
 		}
 	}
 }
+func TestGetTemCabecalhosDeSeguranca(t *testing.T) {
+	srv := New(memstore.New(), Config{Token: "segredo"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	url := ts.URL + "/v1/kv/pagina"
+
+	// Um valor que parece HTML: sem os cabeçalhos, um navegador poderia
+	// tentar interpretá-lo como página.
+	resp := pedido(t, http.MethodPut, url, "<script>alert(1)</script>")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("PUT: status = %d; quer %d", resp.StatusCode, http.StatusNoContent)
+	}
+
+	resp = pedido(t, http.MethodGet, url, "")
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET: status = %d; quer %d", resp.StatusCode, http.StatusOK)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/octet-stream" {
+		t.Errorf("Content-Type = %q; quer %q", got, "application/octet-stream")
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q; quer %q", got, "nosniff")
+	}
+}
