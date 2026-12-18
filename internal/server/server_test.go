@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +12,7 @@ import (
 )
 
 func TestHealthz(t *testing.T) {
-	srv := New(memstore.New(), Config{Token: "segredo"})
+	srv := novoServidor(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -27,7 +28,7 @@ func TestHealthz(t *testing.T) {
 }
 
 func TestTokenInvalidoRetorna401(t *testing.T) {
-	srv := New(memstore.New(), Config{Token: "segredo"})
+	srv := novoServidor(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -58,7 +59,7 @@ func TestTokenInvalidoRetorna401(t *testing.T) {
 	}
 }
 func TestPutEGetComTokenCerto(t *testing.T) {
-	srv := New(memstore.New(), Config{Token: "segredo"})
+	srv := novoServidor(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -125,7 +126,7 @@ func pedido(t *testing.T, metodo, url, corpo string) *http.Response {
 }
 
 func TestGetChaveInexistenteRetorna404(t *testing.T) {
-	srv := New(memstore.New(), Config{Token: "segredo"})
+	srv := novoServidor(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -138,7 +139,7 @@ func TestGetChaveInexistenteRetorna404(t *testing.T) {
 }
 
 func TestChaveVaziaRetorna400(t *testing.T) {
-	srv := New(memstore.New(), Config{Token: "segredo"})
+	srv := novoServidor(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -151,7 +152,7 @@ func TestChaveVaziaRetorna400(t *testing.T) {
 }
 
 func TestValorGrandeRetorna413(t *testing.T) {
-	srv := New(memstore.New(), Config{Token: "segredo"})
+	srv := novoServidor(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -166,7 +167,7 @@ func TestValorGrandeRetorna413(t *testing.T) {
 	}
 }
 func TestDeleteEIdempotente(t *testing.T) {
-	srv := New(memstore.New(), Config{Token: "segredo"})
+	srv := novoServidor(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -196,7 +197,7 @@ func TestDeleteEIdempotente(t *testing.T) {
 	}
 }
 func TestTokenQuaseCertoRetorna401(t *testing.T) {
-	srv := New(memstore.New(), Config{Token: "segredo"})
+	srv := novoServidor(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -226,7 +227,7 @@ func TestTokenQuaseCertoRetorna401(t *testing.T) {
 	}
 }
 func TestGetTemCabecalhosDeSeguranca(t *testing.T) {
-	srv := New(memstore.New(), Config{Token: "segredo"})
+	srv := novoServidor(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -251,5 +252,61 @@ func TestGetTemCabecalhosDeSeguranca(t *testing.T) {
 	}
 	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Errorf("X-Content-Type-Options = %q; quer %q", got, "nosniff")
+	}
+}
+
+// novoServidor cria um Server de teste com o token "segredo".
+func novoServidor(t *testing.T) *Server {
+	t.Helper()
+
+	srv, err := New(memstore.New(), Config{Token: "segredo"})
+	if err != nil {
+		t.Fatalf("erro ao criar servidor: %v", err)
+	}
+	return srv
+}
+
+// TestNewRecusaTokenVazio garante que New não cria servidor sem token útil
+// (vazio ou só espaços).
+func TestNewRecusaTokenVazio(t *testing.T) {
+	for _, token := range []string{"", "   ", "\t\n"} {
+		srv, err := New(memstore.New(), Config{Token: token})
+		if !errors.Is(err, ErrTokenVazio) {
+			t.Errorf("token %q: err = %v; quer %v", token, err, ErrTokenVazio)
+		}
+		if srv != nil {
+			t.Errorf("token %q: srv = %v; quer nil", token, srv)
+		}
+	}
+}
+
+// TestBearerVazioRetorna401 garante que um Bearer sem token nunca autentica.
+func TestBearerVazioRetorna401(t *testing.T) {
+	srv := novoServidor(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	casos := []string{
+		"Bearer",
+		"Bearer ",
+		"Bearer    ",
+	}
+
+	for _, auth := range casos {
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/v1/kv/minha-chave", nil)
+		if err != nil {
+			t.Fatalf("erro ao criar pedido: %v", err)
+		}
+		req.Header.Set("Authorization", auth)
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("erro ao chamar: %v", err)
+		}
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("Authorization %q: status = %d; quer %d", auth, resp.StatusCode, http.StatusUnauthorized)
+		}
 	}
 }

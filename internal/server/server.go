@@ -20,11 +20,21 @@ type Server struct {
 	token string
 }
 
-func New(st store.Store, cfg Config) *Server {
+// ErrTokenVazio é retornado por New quando a configuração não traz um token
+// útil (vazio ou só espaços).
+var ErrTokenVazio = errors.New("server: token vazio")
+
+// New cria o servidor. Recusa token vazio ou só de espaços para nunca subir
+// sem autenticação.
+func New(st store.Store, cfg Config) (*Server, error) {
+	token := strings.TrimSpace(cfg.Token)
+	if token == "" {
+		return nil, ErrTokenVazio
+	}
 	return &Server{
 		store: st,
-		token: cfg.Token,
-	}
+		token: token,
+	}, nil
 }
 
 func (s *Server) Handler() http.Handler {
