@@ -155,4 +155,45 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 			t.Fatalf("valor grande: err = %v; quer ErrTooLarge", err)
 		}
 	})
+
+	// PutIfAbsentAposDelete: uma chave apagada volta a ser "ausente",
+	// então o PutIfAbsent seguinte deve criá-la de novo com o valor novo.
+	t.Run("PutIfAbsentAposDelete", func(t *testing.T) {
+		s := open(t)
+		if err := s.PutIfAbsent([]byte("slug"), []byte("v1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Delete([]byte("slug")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutIfAbsent([]byte("slug"), []byte("v2")); err != nil {
+			t.Fatalf("PutIfAbsent depois de Delete falhou: %v", err)
+		}
+		got, err := s.Get([]byte("slug"))
+		if err != nil || !bytes.Equal(got, []byte("v2")) {
+			t.Fatalf("Get = %q, %v; quer \"v2\", nil", got, err)
+		}
+	})
+
+	// PutIfAbsentValidaEntrada: o PutIfAbsent impõe as mesmas regras do Put
+	// (chave vazia e limites de tamanho), mesmo quando a chave já existe.
+	t.Run("PutIfAbsentValidaEntrada", func(t *testing.T) {
+		s := open(t)
+		if err := s.PutIfAbsent(nil, []byte("v")); err == nil {
+			t.Fatal("PutIfAbsent com chave vazia deveria falhar")
+		}
+		bigKey := make([]byte, record.MaxKeySize+1)
+		if err := s.PutIfAbsent(bigKey, []byte("v")); !errors.Is(err, record.ErrTooLarge) {
+			t.Fatalf("chave grande: err = %v; quer ErrTooLarge", err)
+		}
+		bigVal := make([]byte, record.MaxValueSize+1)
+		if err := s.PutIfAbsent([]byte("k"), bigVal); !errors.Is(err, record.ErrTooLarge) {
+			t.Fatalf("valor grande: err = %v; quer ErrTooLarge", err)
+		}
+		// Chave que já existe com valor grande: validação vem antes de ErrAlreadyExists.
+		_ = s.Put([]byte("existe"), []byte("v"))
+		if err := s.PutIfAbsent([]byte("existe"), bigVal); !errors.Is(err, record.ErrTooLarge) {
+			t.Fatalf("valor grande em chave existente: err = %v; quer ErrTooLarge", err)
+		}
+	})
 }
