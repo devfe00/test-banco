@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -307,6 +309,75 @@ func TestBearerVazioRetorna401(t *testing.T) {
 
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Errorf("Authorization %q: status = %d; quer %d", auth, resp.StatusCode, http.StatusUnauthorized)
+		}
+	}
+}
+
+// storeComErro é um Store de mentira em que toda operação falha com err.
+type storeComErro struct{ err error }
+
+// Put sempre falha com o erro configurado.
+func (s storeComErro) Put(key, value []byte) error { return s.err }
+
+// PutIfAbsent sempre falha com o erro configurado.
+func (s storeComErro) PutIfAbsent(key, value []byte) error { return s.err }
+
+// Get sempre falha com o erro configurado.
+func (s storeComErro) Get(key []byte) ([]byte, error) { return nil, s.err }
+
+// Delete sempre falha com o erro configurado.
+func (s storeComErro) Delete(key []byte) error { return s.err }
+
+// Close não faz nada.
+func (s storeComErro) Close() error { return nil }
+
+// TestErro500LogaOErroRealENaoVazaParaOCliente confere que o erro real vai
+// para o log e que o corpo da resposta traz só "erro interno".
+func TestErro500LogaOErroRealENaoVazaParaOCliente(t *testing.T) {
+	const textoDoErro = "disco cheio em /var/lib/kvdb/seg-0001.log"
+
+	casos := []struct {
+		metodo  string
+		caminho string
+	}{
+		{http.MethodPut, "/v1/kv/a"},
+		{http.MethodGet, "/v1/kv/a"},
+		{http.MethodDelete, "/v1/kv/a"},
+	}
+
+	for _, c := range casos {
+		var saidaDoLog bytes.Buffer
+		srv, err := New(storeComErro{err: errors.New(textoDoErro)}, Config{
+			Token:  "segredo",
+			Logger: log.New(&saidaDoLog, "", 0),
+		})
+		if err != nil {
+			t.Fatalf("erro ao criar servidor: %v", err)
+		}
+
+		req := httptest.NewRequest(c.metodo, c.caminho, strings.NewReader("valor"))
+		req.Header.Set("Authorization", "Bearer segredo")
+		rec := httptest.NewRecorder()
+
+		srv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Errorf("%s: status = %d; quer %d", c.metodo, rec.Code, http.StatusInternalServerError)
+		}
+
+		corpo := strings.TrimSpace(rec.Body.String())
+		if corpo != "erro interno" {
+			t.Errorf("%s: corpo = %q; quer %q", c.metodo, corpo, "erro interno")
+		}
+		if strings.Contains(corpo, "disco cheio") || strings.Contains(corpo, "/var/lib") {
+			t.Errorf("%s: o corpo vazou o erro real: %q", c.metodo, corpo)
+		}
+
+		log := saidaDoLog.String()
+		for _, quer := range []string{c.metodo, c.caminho, textoDoErro} {
+			if !strings.Contains(log, quer) {
+				t.Errorf("%s: log %q não contém %q", c.metodo, log, quer)
+			}
 		}
 	}
 }

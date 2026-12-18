@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 
@@ -11,13 +12,17 @@ import (
 	"github.com/devfe00/test-banco/internal/store"
 )
 
+// Config reúne a configuração do servidor.
 type Config struct {
 	Token string
+	// Logger recebe os erros internos. Se for nil, usa o log padrão.
+	Logger *log.Logger
 }
 
 type Server struct {
-	store store.Store
-	token string
+	store  store.Store
+	token  string
+	logger *log.Logger
 }
 
 // ErrTokenVazio é retornado por New quando a configuração não traz um token
@@ -31,9 +36,14 @@ func New(st store.Store, cfg Config) (*Server, error) {
 	if token == "" {
 		return nil, ErrTokenVazio
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
 	return &Server{
-		store: st,
-		token: token,
+		store:  st,
+		token:  token,
+		logger: logger,
 	}, nil
 }
 
@@ -68,6 +78,13 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// erroInterno registra no log o erro real (método, caminho e erro) e responde
+// ao cliente apenas "erro interno", sem caminho de disco nem texto do erro.
+func (s *Server) erroInterno(w http.ResponseWriter, r *http.Request, err error) {
+	s.logger.Printf("erro interno: %s %q: %v", r.Method, r.URL.Path, err)
+	http.Error(w, "erro interno", http.StatusInternalServerError)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -106,7 +123,7 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid key or value", http.StatusBadRequest)
 			return
 		}
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.erroInterno(w, r, err)
 		return
 	}
 
@@ -130,7 +147,7 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.erroInterno(w, r, err)
 		return
 	}
 
@@ -152,7 +169,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.Delete([]byte(key)); err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.erroInterno(w, r, err)
 		return
 	}
 
