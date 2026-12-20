@@ -199,6 +199,9 @@ func TestDeleteEIdempotente(t *testing.T) {
 		t.Fatalf("GET depois do DELETE: status = %d; quer %d", resp.StatusCode, http.StatusNotFound)
 	}
 }
+
+// TestTokenQuaseCertoRetorna401 verifica que tokens parecidos com o correto
+// (prefixo, sufixo ou tamanho diferente) são recusados com 401.
 func TestTokenQuaseCertoRetorna401(t *testing.T) {
 	srv := novoServidor(t)
 	ts := httptest.NewServer(srv.Handler())
@@ -229,6 +232,9 @@ func TestTokenQuaseCertoRetorna401(t *testing.T) {
 		}
 	}
 }
+
+// TestGetTemCabecalhosDeSeguranca verifica que o GET responde com
+// Content-Type application/octet-stream e X-Content-Type-Options nosniff.
 func TestGetTemCabecalhosDeSeguranca(t *testing.T) {
 	srv := novoServidor(t)
 	ts := httptest.NewServer(srv.Handler())
