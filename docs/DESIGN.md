@@ -32,7 +32,7 @@ Pacotes:
 |---|---|---|
 | `internal/record` | formato binário de um registro (encode/decode + CRC) | A |
 | `internal/engine` | segmentos, índice, Put/Get/Delete, recuperação, compactação | A |
-| `internal/store` | interface `Store` (o contrato) + `ErrNotFound` | ambos |
+| `internal/store` | interface `Store` (o contrato) + `ErrNotFound` e `ErrAlreadyExists` | ambos |
 | `internal/store/memstore` | implementação em memória (referência + desenvolvimento do servidor) | B |
 | `internal/store/storetest` | suíte de testes de contrato, roda contra qualquer `Store` | ambos |
 | `internal/server` | HTTP, autenticação, limites | B |
@@ -87,6 +87,7 @@ Estruturas:
 Operações:
 
 - **Put(k, v):** codifica → escreve no segmento ativo → `fsync` conforme a política → só então atualiza o índice.
+- **PutIfAbsent(k, v):** valida tamanhos (mesmas regras do Put, mesmo se a chave já existir) → se a chave está no índice, devolve `ErrAlreadyExists` sem escrever nada → senão grava como o Put. Tudo sob o lock do escritor, então não há corrida entre a checagem e a escrita.
 - **Get(k):** índice → `ReadAt(offset, tamanho)` → `Decode` (confere CRC) → devolve cópia do valor. Se o CRC falhar, retorna erro de corrupção, nunca o dado.
 - **Delete(k):** se a chave existe, escreve tombstone → `fsync` → remove do índice. Chave inexistente: sucesso sem escrever.
 
@@ -120,14 +121,18 @@ Autenticação: header `Authorization: Bearer <KVDB_TOKEN>` em todas as rotas (e
 
 | Método e rota | Corpo | Resposta |
 |---|---|---|
-| `PUT /v1/kv/{key...}` | bytes do valor | `204` |
+| `PUT /v1/kv/{key...}` | bytes do valor | `204` (grava ou sobrescreve) |
+| `PUT /v1/kv/{key...}` com `If-None-Match: *` | bytes do valor | `204` se criou, `412` se a chave já existe (não sobrescreve) |
 | `GET /v1/kv/{key...}` | — | `200` + bytes do valor, ou `404` |
 | `DELETE /v1/kv/{key...}` | — | `204` (idempotente) |
-| `GET /healthz` | — | `200` |
+| `GET /healthz` | — | `200` se saudável, `503` se o engine estiver fechado ou quebrado por falha de disco |
 
 - Chaves binárias vão com percent-encoding na URL. A chave é sempre tratada como bytes opacos: nunca é usada como nome de arquivo ou caminho.
 - Segmentos "." e ".." escritos literalmente no caminho (ex.: /v1/kv/a/../b) são normalizados pelo roteador HTTP, que responde com redirect 307 antes de chegar ao handler; nada é gravado. Para usar ".." como chave de verdade, o cliente envia %2e%2e.
-- Erros: `400` chave vazia/grande, `401` token ausente/errado, `413` valor maior que 16 MiB, `500` erro interno (nunca vazar caminhos do disco).
+- `If-None-Match: *` é o único valor aceito nesse header; qualquer outro valor devolve `400`. O `PutIfAbsent` é atômico: a checagem e a escrita acontecem sob o mesmo lock do escritor, então duas requisições simultâneas para a mesma chave nunca criam as duas (uma recebe `412`). É o que o encurtador usa para não sobrescrever links existentes.
+- `/healthz` não exige token. Ele devolve `503` quando o engine sinaliza falha irrecuperável de escrita (`Healthy()`), para o host reiniciar ou alertar.
+- Erros: `400` chave vazia/grande ou `If-None-Match` inválido, `401` token ausente/errado, `412` chave já existe (só com `If-None-Match: *`), `413` valor maior que 16 MiB, `500` erro interno (nunca vazar caminhos do disco; o erro real vai só para o log).
+- `GET` responde com `Content-Type: application/octet-stream` e `X-Content-Type-Options: nosniff`.
 - Timeouts de leitura/escrita e `Shutdown` gracioso (fecha o engine por último).
 
 ## 9. Produção
