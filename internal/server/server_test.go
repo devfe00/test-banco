@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/devfe00/test-banco/internal/record"
+	"github.com/devfe00/test-banco/internal/store"
 	"github.com/devfe00/test-banco/internal/store/memstore"
 )
 
@@ -268,11 +269,21 @@ func TestGetTemCabecalhosDeSeguranca(t *testing.T) {
 func novoServidor(t *testing.T) *Server {
 	t.Helper()
 
-	srv, err := New(memstore.New(), Config{Token: "segredo"})
+	srv, _ := novoServidorComStore(t)
+	return srv
+}
+
+// novoServidorComStore cria um Server de teste com o token "segredo" e
+// devolve também o store, para o teste conferir o que foi gravado.
+func novoServidorComStore(t *testing.T) (*Server, store.Store) {
+	t.Helper()
+
+	st := memstore.New()
+	srv, err := New(st, Config{Token: "segredo"})
 	if err != nil {
 		t.Fatalf("erro ao criar servidor: %v", err)
 	}
-	return srv
+	return srv, st
 }
 
 // TestNewRecusaTokenVazio garante que New não cria servidor sem token útil
@@ -469,5 +480,74 @@ func TestChaveComPontosNoMeio(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusOK || string(corpo) != "x" {
 		t.Fatalf("GET: status = %d, corpo = %q; quer %d e %q", resp.StatusCode, corpo, http.StatusOK, "x")
+	}
+}
+
+// chamaHandler chama o handler direto, sem rede nem cliente HTTP, para que o
+// caminho chegue ao roteador sem ser normalizado antes. Envia o token certo.
+func chamaHandler(srv *Server, metodo, alvo, corpo string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(metodo, alvo, strings.NewReader(corpo))
+	req.Header.Set("Authorization", "Bearer segredo")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+// TestSegmentosPontoNoCaminhoRedirecionam verifica que "a/../b" escrito
+// literalmente é normalizado pelo roteador (resposta 3xx) e que PUT, GET e
+// DELETE não gravam nem apagam nada: a chave "b" continua com o valor original
+// e a chave "a/../b" não existe.
+func TestSegmentosPontoNoCaminhoRedirecionam(t *testing.T) {
+	for _, metodo := range []string{http.MethodPut, http.MethodGet, http.MethodDelete} {
+		t.Run(metodo, func(t *testing.T) {
+			srv, st := novoServidorComStore(t)
+			if err := st.Put([]byte("b"), []byte("original")); err != nil {
+				t.Fatalf("Put inicial: %v", err)
+			}
+
+			rec := chamaHandler(srv, metodo, "/v1/kv/a/../b", "novo")
+			if rec.Code < 300 || rec.Code > 399 {
+				t.Fatalf("%s: status = %d; quer 3xx", metodo, rec.Code)
+			}
+
+			if _, err := st.Get([]byte("a/../b")); !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("chave %q: err = %v; quer ErrNotFound", "a/../b", err)
+			}
+			got, err := st.Get([]byte("b"))
+			if err != nil {
+				t.Fatalf("Get de %q: %v", "b", err)
+			}
+			if string(got) != "original" {
+				t.Errorf("chave %q = %q; quer %q", "b", got, "original")
+			}
+		})
+	}
+}
+
+// TestChaveDoisPontosCodificada verifica que ".." enviado como %2e%2e é uma
+// chave comum: o PUT responde 204, o valor fica no store sob a chave ".." e o
+// GET do mesmo caminho devolve o mesmo valor.
+func TestChaveDoisPontosCodificada(t *testing.T) {
+	srv, st := novoServidorComStore(t)
+
+	rec := chamaHandler(srv, http.MethodPut, "/v1/kv/%2e%2e", "valor")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("PUT: status = %d; quer %d", rec.Code, http.StatusNoContent)
+	}
+
+	got, err := st.Get([]byte(".."))
+	if err != nil {
+		t.Fatalf("Get de %q: %v", "..", err)
+	}
+	if string(got) != "valor" {
+		t.Errorf("store: chave %q = %q; quer %q", "..", got, "valor")
+	}
+
+	rec = chamaHandler(srv, http.MethodGet, "/v1/kv/%2e%2e", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET: status = %d; quer %d", rec.Code, http.StatusOK)
+	}
+	if rec.Body.String() != "valor" {
+		t.Errorf("GET: corpo = %q; quer %q", rec.Body.String(), "valor")
 	}
 }
