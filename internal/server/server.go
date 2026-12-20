@@ -1,8 +1,10 @@
 package server
 
 import (
+	"crypto/subtle"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 
@@ -10,20 +12,39 @@ import (
 	"github.com/devfe00/test-banco/internal/store"
 )
 
+// Config reúne a configuração do servidor.
 type Config struct {
 	Token string
+	// Logger recebe os erros internos. Se for nil, usa o log padrão.
+	Logger *log.Logger
 }
 
 type Server struct {
-	store store.Store
-	token string
+	store  store.Store
+	token  string
+	logger *log.Logger
 }
 
-func New(st store.Store, cfg Config) *Server {
-	return &Server{
-		store: st,
-		token: cfg.Token,
+// ErrTokenVazio é retornado por New quando a configuração não traz um token
+// útil (vazio ou só espaços).
+var ErrTokenVazio = errors.New("server: token vazio")
+
+// New cria o servidor. Recusa token vazio ou só de espaços para nunca subir
+// sem autenticação.
+func New(st store.Store, cfg Config) (*Server, error) {
+	token := strings.TrimSpace(cfg.Token)
+	if token == "" {
+		return nil, ErrTokenVazio
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+	return &Server{
+		store:  st,
+		token:  token,
+		logger: logger,
+	}, nil
 }
 
 func (s *Server) Handler() http.Handler {
@@ -44,7 +65,13 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 
 		auth := r.Header.Get("Authorization")
 		const prefix = "Bearer "
-		if s.token == "" || !strings.HasPrefix(auth, prefix) || strings.TrimSpace(auth[len(prefix):]) != s.token {
+		if s.token == "" || !strings.HasPrefix(auth, prefix) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		got := strings.TrimSpace(auth[len(prefix):])
+		if subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -53,18 +80,36 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 	})
 }
 
+// erroInterno registra no log o erro real (método, caminho e erro) e responde
+// ao cliente apenas "erro interno", sem caminho de disco nem texto do erro.
+func (s *Server) erroInterno(w http.ResponseWriter, r *http.Request, err error) {
+	s.logger.Printf("erro interno: %s %q: %v", r.Method, r.URL.Path, err)
+	http.Error(w, "erro interno", http.StatusInternalServerError)
+}
+
+// chaveDoPedido lê a chave do caminho e a valida (não vazia e com no máximo
+// record.MaxKeySize bytes). Se for inválida, já responde 400 e devolve
+// ok=false; quem chamou só precisa dar return.
+func chaveDoPedido(w http.ResponseWriter, r *http.Request) (key string, ok bool) {
+	key = r.PathValue("key")
+	if key == "" {
+		http.Error(w, "empty key", http.StatusBadRequest)
+		return "", false
+	}
+	if len(key) > record.MaxKeySize {
+		http.Error(w, "key too large", http.StatusBadRequest)
+		return "", false
+	}
+	return key, true
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
-	key := r.PathValue("key")
-	if key == "" {
-		http.Error(w, "empty key", http.StatusBadRequest)
-		return
-	}
-	if len(key) > record.MaxKeySize {
-		http.Error(w, "key too large", http.StatusBadRequest)
+	key, ok := chaveDoPedido(w, r)
+	if !ok {
 		return
 	}
 
@@ -89,7 +134,7 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid key or value", http.StatusBadRequest)
 			return
 		}
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.erroInterno(w, r, err)
 		return
 	}
 
@@ -97,13 +142,8 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
-	key := r.PathValue("key")
-	if key == "" {
-		http.Error(w, "empty key", http.StatusBadRequest)
-		return
-	}
-	if len(key) > record.MaxKeySize {
-		http.Error(w, "key too large", http.StatusBadRequest)
+	key, ok := chaveDoPedido(w, r)
+	if !ok {
 		return
 	}
 
@@ -113,27 +153,24 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.erroInterno(w, r, err)
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(val)
 }
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
-	key := r.PathValue("key")
-	if key == "" {
-		http.Error(w, "empty key", http.StatusBadRequest)
-		return
-	}
-	if len(key) > record.MaxKeySize {
-		http.Error(w, "key too large", http.StatusBadRequest)
+	key, ok := chaveDoPedido(w, r)
+	if !ok {
 		return
 	}
 
 	if err := s.store.Delete([]byte(key)); err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.erroInterno(w, r, err)
 		return
 	}
 

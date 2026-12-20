@@ -74,6 +74,7 @@ data/
 - Nunca se rotaciona um segmento vazio: um registro maior que `MaxSegmentSize` ganha um segmento só para ele.
 - Os ids precisam ser contínuos (sem buraco no meio). Buraco = segmento faltando: o banco recusa abrir (`ErrMissingSegment`). Faltar os mais antigos é normal (a compactação os apaga).
 - Arquivos que não seguem o padrão `NNNNNN.seg` são ignorados.
+- Chaves e valores só existem dentro dos registros e do índice em memória; nenhuma chave vira nome de arquivo ou caminho (vale também para a compactação).
 
 ## 5. Engine
 
@@ -126,7 +127,8 @@ Autenticação: header `Authorization: Bearer <KVDB_TOKEN>` em todas as rotas (e
 | `DELETE /v1/kv/{key...}` | — | `204` (idempotente) |
 | `GET /healthz` | — | `200` se saudável, `503` se o engine estiver fechado ou quebrado por falha de disco |
 
-- Chaves binárias vão com percent-encoding na URL.
+- Chaves binárias vão com percent-encoding na URL. A chave é sempre tratada como bytes opacos: nunca é usada como nome de arquivo ou caminho.
+- Segmentos "." e ".." escritos literalmente no caminho (ex.: /v1/kv/a/../b) são normalizados pelo roteador HTTP, que responde com redirect 307 antes de chegar ao handler; nada é gravado. Para usar ".." como chave de verdade, o cliente envia %2e%2e.
 - `If-None-Match: *` é o único valor aceito nesse header; qualquer outro valor devolve `400`. O `PutIfAbsent` é atômico: a checagem e a escrita acontecem sob o mesmo lock do escritor, então duas requisições simultâneas para a mesma chave nunca criam as duas (uma recebe `412`). É o que o encurtador usa para não sobrescrever links existentes.
 - `/healthz` não exige token. Ele devolve `503` quando o engine sinaliza falha irrecuperável de escrita (`Healthy()`), para o host reiniciar ou alertar.
 - Erros: `400` chave vazia/grande ou `If-None-Match` inválido, `401` token ausente/errado, `412` chave já existe (só com `If-None-Match: *`), `413` valor maior que 16 MiB, `500` erro interno (nunca vazar caminhos do disco; o erro real vai só para o log).
