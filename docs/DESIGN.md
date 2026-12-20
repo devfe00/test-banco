@@ -74,6 +74,7 @@ data/
 - Nunca se rotaciona um segmento vazio: um registro maior que `MaxSegmentSize` ganha um segmento só para ele.
 - Os ids precisam ser contínuos (sem buraco no meio). Buraco = segmento faltando: o banco recusa abrir (`ErrMissingSegment`). Faltar os mais antigos é normal (a compactação os apaga).
 - Arquivos que não seguem o padrão `NNNNNN.seg` são ignorados.
+- Chaves e valores só existem dentro dos registros e do índice em memória; nenhuma chave vira nome de arquivo ou caminho (vale também para a compactação).
 
 ## 5. Engine
 
@@ -124,7 +125,8 @@ Autenticação: header `Authorization: Bearer <KVDB_TOKEN>` em todas as rotas (e
 | `DELETE /v1/kv/{key...}` | — | `204` (idempotente) |
 | `GET /healthz` | — | `200` |
 
-- Chaves binárias vão com percent-encoding na URL.
+- Chaves binárias vão com percent-encoding na URL. A chave é sempre tratada como bytes opacos: nunca é usada como nome de arquivo ou caminho.
+- Segmentos "." e ".." escritos literalmente no caminho (ex.: /v1/kv/a/../b) são normalizados pelo roteador HTTP, que responde com redirect 307 antes de chegar ao handler; nada é gravado. Para usar ".." como chave de verdade, o cliente envia %2e%2e.
 - Erros: `400` chave vazia/grande, `401` token ausente/errado, `413` valor maior que 16 MiB, `500` erro interno (nunca vazar caminhos do disco).
 - Timeouts de leitura/escrita e `Shutdown` gracioso (fecha o engine por último).
 
