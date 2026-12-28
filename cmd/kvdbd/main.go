@@ -25,7 +25,10 @@ func main() {
 		addr = ":8080"
 	}
 
-	srv := server.New(memstore.New(), server.Config{Token: token})
+	srv, err := server.New(memstore.New(), server.Config{Token: token})
+	if err != nil {
+		log.Fatalf("erro ao criar o servidor: %v", err)
+	}
 
 	httpSrv := &http.Server{
 		Addr:              addr,
